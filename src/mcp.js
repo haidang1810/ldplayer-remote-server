@@ -157,6 +157,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'agent_log',
+    description:
+      'Reads the log of the agent (ldremote.exe) on a PC, to diagnose streaming or control problems: the last `lines` lines of today\'s file (or of `file`, one of the daily files listed in the reply), optionally only lines containing `grep` (case-insensitive). ' +
+      'Useful filters: "gpu" (capture/encoder, fallback to scrcpy), "webrtc" / "rtc-fallback" (transport), "viewer" (freezes, per-minute summary with fps/mbps/loss/rtt), "bit rate", "scrcpy", "error", "popups".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machine: machineProp,
+        lines: { type: 'integer', minimum: 1, maximum: 5000, description: 'How many lines from the end (default 200).' },
+        grep: { type: 'string', description: 'Keep only lines containing this text.' },
+        file: { type: 'string', description: 'A daily log file name, e.g. agent.2026-12-03.log (default: newest).' },
+      },
+      required: ['machine'],
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: 'ldconsole',
     description:
       'Runs LDPlayer\'s ldconsole.exe on the PC with the given args, e.g. ["list2"], ["modify","--index","1","--resolution","1080,1920,320"], ["globalsetting","--fps","60"], ["setprop","--index","1","--key","k","--value","v"]. ' +
@@ -294,6 +311,16 @@ async function callTool(name, a, user, api) {
       const msg = Number.isInteger(a.copy_from) ? { action: 'copy', name, from: a.copy_from } : { action: 'create', name };
       const r = await cmd(msg, 60000);
       return text({ ok: true, index: r.index ?? null, pending: !!r.pending });
+    }
+
+    case 'agent_log': {
+      const msg = { action: 'log' };
+      if (Number.isInteger(a.lines)) msg.lines = a.lines;
+      if (typeof a.grep === 'string') msg.grep = a.grep;
+      if (typeof a.file === 'string') msg.file = a.file;
+      const r = await cmd(msg, 20000);
+      const head = `${r.file} (${r.matching_lines} dòng khớp${r.truncated ? ', chỉ hiện phần cuối' : ''}; các file: ${(r.files ?? []).join(', ')})`;
+      return text(`${head}\n\n${r.text || '(trống)'}`);
     }
 
     case 'ldconsole': {

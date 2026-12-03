@@ -97,6 +97,7 @@ claude mcp add --transport http ldplayer https://DOMAIN/mcp --header "Authorizat
 | `push_file` / `pull_file` | ghi / đọc file trên máy Android (tối đa 8 MB, text hoặc base64) |
 | `list_apps` · `app` | ứng dụng đã cài; mở / dừng / gỡ |
 | `instance` · `create_instance` | bật, tắt, khởi động lại, đổi tên, xoá; tạo mới / nhân bản |
+| `agent_log` | đọc log của agent trên PC (dòng cuối, lọc theo chữ, chọn ngày) để chẩn đoán lỗi stream / điều khiển |
 | `ldconsole` | lệnh `ldconsole.exe` bất kỳ (`modify --resolution`, `setprop`, `globalsetting`, …) |
 
 Giới hạn có chủ đích (agent từ chối):
