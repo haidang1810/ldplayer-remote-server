@@ -72,6 +72,42 @@ API (cần đăng nhập, `:m` là id PC, `:i` là số thứ tự máy LDPlayer
 
 Cần agent Rust bản mới; agent cũ không trả lời các lệnh này (web báo "PC không phản hồi").
 
+Script cũng gọi được các API trên bằng API key thay cho đăng nhập: header `Authorization: Bearer ldr_…` (chỉ API máy ảo; API tài khoản / admin vẫn cần đăng nhập). Ví dụ cài APK từ file trên máy:
+
+```bash
+curl -H "Authorization: Bearer ldr_…" -H "X-File-Name: game.apk" --data-binary @game.apk https://DOMAIN/api/machines/1/instances/0/apk
+```
+
+## MCP cho AI agent
+
+`POST https://DOMAIN/mcp` là MCP server (Streamable HTTP, JSON-RPC), xác thực bằng API key của tài khoản. AI agent (Claude Code, Claude Desktop, Cursor, …) điều khiển mọi PC và máy LDPlayer của tài khoản đó. Thêm vào Claude Code:
+
+```bash
+claude mcp add --transport http ldplayer https://DOMAIN/mcp --header "Authorization: Bearer ldr_…"
+```
+
+| Công cụ | Việc |
+|---|---|
+| `list_devices` | các PC (id, online) và máy LDPlayer trên mỗi PC (index, đang chạy, serial adb) |
+| `adb` | chạy lệnh adb bất kỳ trên một máy: `["shell","pm","list","packages"]`, `["logcat","-d"]`, `["exec-out","screencap","-p"]` (`binary`), `["reboot"]`, … |
+| `shell` | một dòng lệnh shell Android (pipe, `&&`); `input tap/swipe/text/keyevent`, `am start`, `uiautomator dump`, … |
+| `screenshot` | ảnh màn hình JPEG (cạnh dài tối đa `max_size`, mặc định 1280) |
+| `install_apk` | cài APK từ URL http(s) công khai: server tải về rồi đi như cài APK từ web (tự bật máy, bật ADB) |
+| `job_status` | tiến trình cài APK |
+| `push_file` / `pull_file` | ghi / đọc file trên máy Android (tối đa 8 MB, text hoặc base64) |
+| `list_apps` · `app` | ứng dụng đã cài; mở / dừng / gỡ |
+| `instance` · `create_instance` | bật, tắt, khởi động lại, đổi tên, xoá; tạo mới / nhân bản |
+| `ldconsole` | lệnh `ldconsole.exe` bất kỳ (`modify --resolution`, `setprop`, `globalsetting`, …) |
+
+Giới hạn có chủ đích (agent từ chối):
+- Các lệnh adb đụng tới file hoặc adb server **trên PC**: `push`, `pull`, `sync`, `install*`, `sideload`, `backup`, `restore`, `connect`, `disconnect`, `pair`, `forward`, `reverse`, `kill-server`, `start-server`, và tuỳ chọn toàn cục (`-s`, `-H`, `-P`). Nếu cho phép thì AI có thể đọc hoặc ghi file bất kỳ trên PC; file đi qua `push_file` / `pull_file` / `install_apk`.
+- Các lệnh `ldconsole` dùng đường dẫn trên PC: `backup`, `restore`, `pull`, `push`, `installapp`, `--file…`.
+- `install_apk` chỉ tải URL trỏ ra Internet: không tải từ localhost, mạng LAN hay địa chỉ metadata của cloud, kể cả khi bị chuyển hướng.
+
+Lệnh dài (`logcat` không `-d`, `top`) bị dừng khi hết `timeout_seconds` (tối đa 600) và trả phần đã in. Mỗi lần gọi công cụ được ghi vào log relay (`mcp <user>: <tool> …`).
+
+**Lưu ý bảo mật:** ai có API key là điều khiển được toàn bộ máy ảo của tài khoản, kể cả quyền root nếu máy bật root. Nên tạo một key riêng cho AI (trang **Tài khoản → API key**) để thu hồi được mà không ảnh hưởng các PC.
+
 ## Cấu hình (`relay.env`)
 
 | Biến | Ý nghĩa |

@@ -3,7 +3,7 @@
 // agent dials back a dedicated channel socket, and the relay pipes viewer ⇄ channel byte-for-byte.
 import { createServer } from 'node:http';
 import { createHmac, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, rmSync } from 'node:fs';
+import { createReadStream, createWriteStream, readFileSync, rmSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { dirname, join } from 'node:path';
@@ -11,9 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { Auth, hashPassword, readJsonBody, safeEqual, sendJson, validateCredentials, verifyPasswordHash } from './auth.js';
 import { DB_PATH, Store } from './db.js';
+import { downloadToFile } from './download.js';
+import { handleMcp, ToolError } from './mcp.js';
 import { serveStatic } from './static.js';
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'public');
+const VERSION = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8')).version;
 // Uploaded APKs live here only until the agent has installed them.
 const UPLOAD_DIR = join(dirname(DB_PATH), 'uploads');
 
@@ -189,26 +192,35 @@ function userAgent(user, machineId) {
   return agent?.userId === user.id ? agent : null;
 }
 
-/**
- * Runs one LDPlayer command on a PC (`{ type: 'cmd', action, ... }` → `{ ok, ... } | { error }`).
- * Sends the HTTP error itself and returns null when it fails.
- */
-async function agentCommand(res, user, machineId, cmd, timeoutMs = 30000) {
-  const agent = userAgent(user, machineId);
-  if (!agent) {
-    sendJson(res, 409, { error: 'PC đang offline.' });
-    return null;
+class CommandError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
   }
+}
+
+/** Runs one command on a PC (`{ type: 'cmd', action, ... }` → reply); throws CommandError. */
+async function runAgentCommand(user, machineId, cmd, timeoutMs = 30000) {
+  const agent = userAgent(user, machineId);
+  if (!agent) throw new CommandError(409, 'PC đang offline.');
+  let reply;
   try {
-    const reply = await agent.request({ type: 'cmd', ...cmd }, timeoutMs);
-    if (reply.error) {
-      sendJson(res, 400, { error: reply.error });
-      return null;
-    }
-    return reply;
+    reply = await agent.request({ type: 'cmd', ...cmd }, timeoutMs);
   } catch (err) {
     const timedOut = err.message === 'agent request timed out';
-    sendJson(res, 504, { error: timedOut ? 'PC không phản hồi (agent cũ? hãy cập nhật ldremote.exe).' : 'PC mất kết nối.' });
+    throw new CommandError(504, timedOut ? 'PC không phản hồi (quá thời gian, hoặc agent cũ: hãy cập nhật ldremote.exe).' : 'PC mất kết nối.');
+  }
+  if (reply.error) throw new CommandError(400, reply.error);
+  return reply;
+}
+
+/** HTTP form of runAgentCommand: sends the error response itself and returns null on failure. */
+async function agentCommand(res, user, machineId, cmd, timeoutMs = 30000) {
+  try {
+    return await runAgentCommand(user, machineId, cmd, timeoutMs);
+  } catch (err) {
+    if (!(err instanceof CommandError)) throw err;
+    sendJson(res, err.status, { error: err.message });
     return null;
   }
 }
@@ -257,12 +269,9 @@ async function handleApkUpload(req, res, user, machineId, index) {
   const size = Number(req.headers['content-length']);
   if (!size) return sendJson(res, 411, { error: 'Thiếu kích thước file.' });
   if (size > config.apkMaxBytes) return sendJson(res, 413, { error: `File quá lớn (tối đa ${Math.round(config.apkMaxBytes / 1048576)} MB).` });
-  let name = cleanName(req.headers['x-file-name'], 120) || 'app.apk';
-  if (!/\.(apk|apks|xapk)$/i.test(name)) name += '.apk';
-  const id = randomUUID();
-  const file = join(UPLOAD_DIR, `${id}.apk`);
-  const job = { id, userId: user.id, agent, file, state: 'uploading', progress: 0, message: '', finished: false, updatedAt: Date.now() };
-  jobs.set(id, job);
+  const name = apkName(req.headers['x-file-name']);
+  const job = newJob(user, agent);
+  const { id, file } = job;
   try {
     await mkdir(UPLOAD_DIR, { recursive: true });
     let received = 0;
@@ -282,11 +291,101 @@ async function handleApkUpload(req, res, user, machineId, index) {
     finishJob(job, 'error', 'PC mất kết nối với server');
     return sendJson(res, 409, { error: 'PC đang offline.' });
   }
-  Object.assign(job, { state: 'downloading', progress: 0, updatedAt: Date.now() });
-  console.log(`job ${id.slice(0, 8)}: install "${name}" (${(size / 1048576).toFixed(1)} MB) on ${agentLabel(agent)} #${index}`);
-  agent.send({ type: 'cmd', action: 'install-apk', job: id, index, name, size });
+  dispatchApkJob(job, index, name, size);
   return sendJson(res, 200, { job: id });
 }
+
+function apkName(raw) {
+  let name = cleanName(raw, 120) || 'app.apk';
+  if (!/\.(apk|apks|xapk)$/i.test(name)) name += '.apk';
+  return name;
+}
+
+function newJob(user, agent) {
+  const id = randomUUID();
+  const job = { id, userId: user.id, agent, file: join(UPLOAD_DIR, `${id}.apk`), state: 'uploading', progress: 0, message: '', finished: false, updatedAt: Date.now() };
+  jobs.set(id, job);
+  return job;
+}
+
+/** The file is on disk: hand the job to the agent (it downloads it from /agent/file). */
+function dispatchApkJob(job, index, name, size) {
+  Object.assign(job, { state: 'downloading', progress: 0, updatedAt: Date.now() });
+  console.log(`job ${job.id.slice(0, 8)}: install "${name}" (${(size / 1048576).toFixed(1)} MB) on ${agentLabel(job.agent)} #${index}`);
+  job.agent.send({ type: 'cmd', action: 'install-apk', job: job.id, index, name, size });
+}
+
+/** MCP install_apk: the relay downloads the URL (public addresses only), then a normal APK job. */
+async function installApkFromUrl(user, machineId, index, url) {
+  const agent = userAgent(user, machineId);
+  if (!agent) throw new ToolError('PC đang offline.');
+  const job = newJob(user, agent);
+  await mkdir(UPLOAD_DIR, { recursive: true });
+  let got;
+  try {
+    got = await downloadToFile(url, job.file, { maxBytes: config.apkMaxBytes });
+  } catch (err) {
+    finishJob(job, 'error', `tải URL thất bại: ${err.message}`);
+    throw new ToolError(`Không tải được APK: ${err.message}`);
+  }
+  if (agent.ws.readyState !== agent.ws.OPEN) {
+    finishJob(job, 'error', 'PC mất kết nối với server');
+    throw new ToolError('PC đang offline.');
+  }
+  dispatchApkJob(job, index, apkName(got.name), got.size);
+  return job.id;
+}
+
+function jobStatus(user, id) {
+  const job = jobs.get(id);
+  if (!job || job.userId !== user.id) return null;
+  return { state: job.state, progress: job.progress, message: job.message };
+}
+
+/** Machines of the user with their devices, for MCP list_devices. */
+async function devicesByMachine(user) {
+  const { devices } = await listDevices(user.id);
+  return store.listMachines(user.id).map((m) => ({
+    machine: m.id,
+    name: m.name,
+    online: !!userAgent(user, m.id),
+    devices: devices
+      .filter((d) => d.machine === m.id)
+      .map((d) => ({ index: d.index ?? null, name: d.name, running: !!d.running, serial: d.id ? d.id.slice(d.id.indexOf('/') + 1) : null, adb: !!d.adb })),
+  }));
+}
+
+/** machine id (number or numeric string) or exact name → machine id of this user. */
+function resolveMachine(user, value) {
+  const machines = store.listMachines(user.id);
+  if (Number.isInteger(value) || (typeof value === 'string' && /^\d+$/.test(value))) {
+    const id = Number(value);
+    if (machines.some((m) => m.id === id)) return id;
+  }
+  if (typeof value === 'string') {
+    const found = machines.filter((m) => m.name.toLowerCase() === value.trim().toLowerCase());
+    if (found.length === 1) return found[0].id;
+    if (found.length > 1) throw new ToolError(`Có nhiều PC tên "${value}", dùng id.`);
+  }
+  throw new ToolError(`Không có PC "${value ?? ''}" (xem list_devices).`);
+}
+
+const mcpApi = {
+  version: VERSION,
+  PACKAGE_RE: null, // set below (declared later in the file)
+  cleanName: (v, max) => cleanName(v, max),
+  devices: devicesByMachine,
+  resolveMachine,
+  async command(user, machineId, cmd, timeoutMs) {
+    try {
+      return await runAgentCommand(user, machineId, cmd, timeoutMs);
+    } catch (err) {
+      throw err instanceof CommandError ? new ToolError(err.message) : err;
+    }
+  },
+  installFromUrl: installApkFromUrl,
+  jobStatus,
+};
 
 /** Agent side of an APK job: `/agent/file?job=` streams the stored upload as binary messages. */
 function sendJobFile(ws, job) {
@@ -306,6 +405,7 @@ function sendJobFile(ws, job) {
 
 const INSTANCE_ACTIONS = new Set(['launch', 'quit', 'reboot']);
 const PACKAGE_RE = /^[A-Za-z][\w]*(\.[A-Za-z_][\w]*)+$/;
+mcpApi.PACKAGE_RE = PACKAGE_RE;
 
 /** LDPlayer management API (instances, screenshots, APKs, apps). Returns false when no route matched. */
 async function handleMachineApi(req, res, user, path) {
@@ -513,9 +613,29 @@ async function handleUserApi(req, res, user, path) {
   return false;
 }
 
+/** Owner of a Bearer API key as a request user (machine API and MCP only, never account routes). */
+function keyUser(req) {
+  if (!/^Bearer\s/i.test(req.headers.authorization ?? '')) return null;
+  const owner = agentOwner(req);
+  if (!owner) return null;
+  if (owner.key_id) store.touchApiKey(owner.key_id);
+  return { id: owner.user_id, username: owner.username, role: 'user', viaKey: true };
+}
+
 async function handleRequest(req, res) {
   const { pathname } = new URL(req.url, 'http://localhost');
+  if (pathname === '/mcp') {
+    const user = keyUser(req);
+    if (!user) return sendJson(res, 401, { error: 'API key required (Authorization: Bearer ldr_…)' }, { 'WWW-Authenticate': 'Bearer' });
+    return handleMcp(req, res, user, mcpApi);
+  }
   if (pathname.startsWith('/api/')) {
+    // Scripts and AI agents: an API key may drive the machine API (not the account API).
+    const byKey = !req.headers.cookie && keyUser(req);
+    if (byKey) {
+      if ((await handleMachineApi(req, res, byKey, pathname)) === false) sendJson(res, 404, { error: 'not found' });
+      return;
+    }
     // The session cookie is SameSite=Strict; also refuse state changes announced from another site.
     if (req.method !== 'GET' && req.headers.origin && !auth.isSameOrigin(req)) return sendJson(res, 403, { error: 'bad origin' });
     if (pathname === '/api/config') {
@@ -542,7 +662,8 @@ const server = createServer((req, res) =>
 
 // ---------------------------------------------------------------- websockets
 
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 1 << 20 });
+// Agents answer pull_file / adb binary output with up to 8 MB of base64 in one message.
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 32 << 20 });
 
 function reject(socket, status) {
   socket.end(`HTTP/1.1 ${status}\r\n\r\n`);
