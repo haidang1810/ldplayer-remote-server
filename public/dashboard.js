@@ -215,6 +215,7 @@ async function loadDevices() {
     const body = await api('GET', '/api/devices', undefined, { quiet: true });
     state.devices = body.devices ?? [];
     state.agents = body.agents ?? [];
+    state.server = body.server ?? null;
     state.devicesError = false;
   } catch (err) {
     if (err.status === 401) return;
@@ -260,7 +261,12 @@ function renderSide() {
   const box = $('side-status');
   if (!state.devicesLoaded) return box.replaceChildren();
   box.replaceChildren(
-    el('div', { class: 'row' }, el('span', { class: `chip ${pcsOnline ? 'ok' : ''}` }, `${pcsOnline} PC online`)),
+    el(
+      'div',
+      { class: 'row' },
+      el('span', { class: `chip ${pcsOnline ? 'ok' : ''}` }, `${pcsOnline} PC online`),
+      state.server && el('span', { class: `chip ${state.server.online ? 'ok' : ''}` }, `${state.server.name} ${state.server.online ? 'sẵn sàng' : 'offline'}`),
+    ),
     el('div', { class: 'row' }, `${running}/${state.devices.length} máy đang chạy`),
   );
 }
@@ -342,7 +348,7 @@ function renderPhones() {
   if (empty) $('phones-empty').replaceChildren(empty);
   $('filters').hidden = !state.devicesLoaded || all.length === 0;
   $('btn-select').hidden = all.length === 0;
-  $('btn-create').hidden = state.devicesLoaded && state.agents.length === 0;
+  $('btn-create').hidden = state.devicesLoaded && state.agents.length === 0 && !state.server?.online;
   $('kpis').hidden = state.devicesLoaded && all.length === 0 && state.machines.length === 0 && !state.devicesError;
 
   if (!state.devicesLoaded) {
@@ -427,6 +433,17 @@ function emptyState() {
       actions: [el('button', { class: 'btn primary', type: 'button', onclick: () => loadDevices() }, icon('refresh'), 'Thử lại')],
     });
   }
+  if (!all.length && state.server?.online) {
+    return emptyBox({
+      iconName: 'server',
+      title: 'Chưa có điện thoại nào',
+      text: `Tạo điện thoại chạy ngay trên ${state.server.name.toLowerCase()} (tối đa ${state.server.perUser} máy mỗi tài khoản), hoặc kết nối PC có LDPlayer của bạn bằng API key.`,
+      actions: [
+        el('button', { class: 'btn primary lg', type: 'button', onclick: () => openCreateDialog() }, icon('plus'), 'Tạo điện thoại'),
+        el('a', { class: 'btn ghost', href: '#keys' }, icon('key'), 'Kết nối PC'),
+      ],
+    });
+  }
   if (!all.length && !state.agents.length && !state.machines.length) {
     return emptyBox({
       iconName: 'sparkle',
@@ -436,7 +453,8 @@ function emptyState() {
       actions: [el('a', { class: 'btn primary lg', href: '#keys' }, icon('key'), 'Tạo API key')],
     });
   }
-  if (!state.agents.length) {
+  // Phones on the server work without any PC: then an offline PC is no reason for a warning box.
+  if (!state.agents.length && !all.some((d) => d.server)) {
     return emptyBox({
       iconName: 'pc',
       warn: true,
@@ -568,7 +586,7 @@ function buildCard(d) {
     el(
       'div',
       { class: 'pinfo' },
-      el('div', {}, el('div', { class: 'pname', title: d.name }, d.name), el('div', { class: 'pmeta' }, icon('pc'), el('span', {}, `${d.agent ?? 'PC'}${d.index !== null && d.index !== undefined ? ` · #${d.index}` : ''}`))),
+      el('div', {}, el('div', { class: 'pname', title: d.name }, d.name), el('div', { class: 'pmeta' }, icon(d.server ? 'server' : 'pc'), el('span', {}, `${d.agent ?? 'PC'}${d.index !== null && d.index !== undefined ? ` · #${d.index}` : ''}`))),
       more,
     ),
     el('div', { class: 'pactions' }, open, power),
@@ -657,13 +675,23 @@ async function deleteInstance(d) {
 }
 
 async function openCreateDialog() {
-  const online = state.machines.filter((m) => m.online);
+  const srv = state.server?.online ? state.server : null;
+  // The server first: it is always there; a PC only while its agent runs.
+  const online = [...(srv ? [{ id: 0, name: srv.name, server: true }] : []), ...state.machines.filter((m) => m.online)];
   if (!online.length) {
     toast('Chưa có PC nào online để tạo máy.', 'error');
     return;
   }
-  const pcSel = el('select', { class: 'input' }, online.map((m) => new Option(m.name, String(m.id))));
+  const pcSel = el('select', { class: 'input' }, online.map((m) => new Option(m.server ? `${m.name} (chạy trên server)` : m.name, String(m.id))));
   if (state.filter.pc && online.some((m) => String(m.id) === state.filter.pc)) pcSel.value = state.filter.pc;
+  const quota = el('small', { class: 'hint' });
+  const showQuota = () => {
+    const onServer = srv && pcSel.value === '0';
+    quota.hidden = !onServer;
+    if (onServer) quota.textContent = `Bạn đã tạo ${srv.mine}/${srv.perUser} điện thoại trên máy chủ · cả máy chủ ${srv.total}/${srv.max} · chạy cùng lúc tối đa ${srv.runningMax}.`;
+  };
+  pcSel.addEventListener('change', showQuota);
+  showQuota();
   const modeNew = el('button', { type: 'button', role: 'radio', 'aria-checked': 'true' }, 'Máy mới');
   const modeCopy = el('button', { type: 'button', role: 'radio', 'aria-checked': 'false' }, 'Nhân bản từ máy có sẵn');
   const srcSel = el('select', { class: 'input' });
@@ -691,10 +719,10 @@ async function openCreateDialog() {
 
   await modal({
     title: 'Tạo máy mới',
-    text: 'Tạo một máy ảo LDPlayer mới trên PC đã chọn.',
+    text: srv ? 'Tạo điện thoại trên máy chủ, hoặc máy ảo LDPlayer trên PC của bạn.' : 'Tạo một máy ảo LDPlayer mới trên PC đã chọn.',
     iconName: 'plus',
     body: [
-      el('label', { class: 'field' }, el('span', {}, 'PC'), pcSel),
+      el('label', { class: 'field' }, el('span', {}, 'Tạo trên'), pcSel, quota),
       el('div', { class: 'field' }, el('span', {}, 'Cách tạo'), el('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Cách tạo' }, modeNew, modeCopy)),
       srcField,
       el('label', { class: 'field' }, el('span', {}, 'Tên máy'), nameInput, el('small', { class: 'hint' }, 'Chữ, số, khoảng trắng và . _ -')),

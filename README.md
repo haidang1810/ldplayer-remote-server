@@ -78,6 +78,40 @@ Script cũng gọi được các API trên bằng API key thay cho đăng nhập
 curl -H "Authorization: Bearer ldr_…" -H "X-File-Name: game.apk" --data-binary @game.apk https://DOMAIN/api/machines/1/instances/0/apk
 ```
 
+## Điện thoại trên máy chủ (cho thuê, không cần PC)
+
+Ngoài máy ảo LDPlayer trên PC của khách, server có thể tự chạy điện thoại Android bằng [redroid](https://github.com/remote-android/redroid-doc) trong Docker. Không cần GPU: Android vẽ bằng CPU (SwiftShader). Trên web chúng hiện như một nơi tạo máy tên **Máy chủ**: mọi tài khoản đang hoạt động bấm *Tạo máy mới → Tạo trên: Máy chủ*, mỗi người chỉ thấy và điều khiển điện thoại mình tạo; admin thấy tất cả.
+
+```
+[Trình duyệt]──https──▶[nginx]──▶[relay 127.0.0.1:8090]◀──ws (localhost, WORKER_KEY)──[ldplayer-worker]──adb──▶[redroid trong Docker]
+```
+
+Cài (sau `install.sh`, bằng root). Cần Docker và driver binder trong kernel (Ubuntu: `linux-modules-extra-$(uname -r)`; VPS OpenVZ/LXC không được):
+
+```bash
+bash /opt/ldplayer-remote-server/deploy/install-worker.sh
+```
+
+Script cài `adb`, nạp `binder_linux` (và cho nó tự nạp khi khởi động lại), tải `scrcpy-server` v4.1 (kiểm SHA-256), build `ldplayer-worker` bằng image Docker `rust` (không cài Rust lên máy), thêm `WORKER_KEY` vào `relay.env`, tạo dịch vụ systemd `ldplayer-worker` và tải image redroid. Sau đó `ldplayer-relay-deploy` tự build lại worker khi thư mục `worker/` đổi. Log: `journalctl -u ldplayer-worker -f`.
+
+Mỗi điện thoại N là container `ldr-phone-N` (adb ở `127.0.0.1:(5555 + 2N)`, không mở ra ngoài) với dữ liệu ở `/var/lib/ldplayer-worker/phones/N`. Tắt máy là xoá container, dữ liệu vẫn còn; xoá máy là xoá cả dữ liệu. Relay ghi ai sở hữu máy nào trong bảng `server_phones` của database.
+
+Cấu hình trong `relay.env` (đổi xong: `systemctl restart ldplayer-relay ldplayer-worker`):
+
+| Biến | Mặc định | |
+|---|---|---|
+| `SERVER_PHONES_MAX` | `6` | tổng số điện thoại trên máy chủ |
+| `SERVER_PHONES_PER_USER` | `2` | mỗi tài khoản tạo tối đa (admin không giới hạn) |
+| `SERVER_PHONES_RUNNING_MAX` | `3` | số máy chạy cùng lúc (bật thêm bị từ chối) |
+| `REDROID_IMAGE` | `redroid/redroid:11.0.0-latest` | Android 11 vẽ thẳng bằng SwiftShader, tốn ít CPU hơn bản 12 trở lên khoảng 45 %; máy ARM thêm `_64only` |
+| `REDROID_WIDTH` / `REDROID_HEIGHT` / `REDROID_DPI` / `REDROID_FPS` | `540` / `960` / `240` / `30` | áp dụng khi bật máy |
+| `REDROID_CPUS` / `REDROID_MEMORY` | trống | giới hạn Docker cho mỗi máy, vd `4` / `3g` |
+| `PHONE_BIT_RATE` / `PHONE_MAX_FPS` | `3000000` / `30` | chất lượng luồng hình |
+
+Tham khảo (VPS 12 nhân không GPU, một game 2D, 540×960, 30 fps, đang có người xem): mỗi máy khoảng 3–4 nhân CPU và 1 GB RAM. Đặt `SERVER_PHONES_RUNNING_MAX` theo số nhân của server.
+
+**Bảo mật:** redroid bắt buộc chạy container `--privileged`, và Android bản userdebug có `su`: ai có adb shell vào máy là có thể lên root trên chính server. Vì vậy với điện thoại trên máy chủ, người dùng thường chỉ được xem, điều khiển, bật/tắt, đổi tên, nhân bản, xoá, cài APK và quản lý ứng dụng; các lệnh `adb`, `shell`, `push_file` / `pull_file`, `ldconsole`, `agent_log` (web và MCP) chỉ dành cho admin đăng nhập bằng web. Khoá tài khoản không tắt máy của họ; xoá tài khoản thì xoá luôn điện thoại của họ trên máy chủ.
+
 ## MCP cho AI agent
 
 `POST https://DOMAIN/mcp` là MCP server (Streamable HTTP, JSON-RPC), xác thực bằng API key của tài khoản. AI agent (Claude Code, Claude Desktop, Cursor, …) điều khiển mọi PC và máy LDPlayer của tài khoản đó. Thêm vào Claude Code:

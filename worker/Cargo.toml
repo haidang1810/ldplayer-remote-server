@@ -1,0 +1,31 @@
+[package]
+name = "ldplayer-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Runs Android phones (redroid in Docker) on the relay's server and streams them through the relay"
+publish = false
+
+# Shares hub / rtc / scrcpy / relay code with the Windows agent (ldplayer-remote-client/agent-rs);
+# keep fixes in step with it.
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "fs", "signal"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

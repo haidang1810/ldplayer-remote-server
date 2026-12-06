@@ -33,6 +33,12 @@ const config = {
   turnHost: process.env.TURN_HOST ?? process.env.DOMAIN,
   turnPort: Number(process.env.TURN_PORT ?? 3478),
   apkMaxBytes: Number(process.env.APK_MAX_MB ?? 2048) * 1024 * 1024,
+  // Phones hosted on this server (redroid worker, deploy/install-worker.sh). The worker connects to
+  // /agent with WORKER_KEY; any active user may create phones there within these limits.
+  workerKey: process.env.WORKER_KEY,
+  serverPhonesMax: Number(process.env.SERVER_PHONES_MAX ?? 6),
+  serverPhonesPerUser: Number(process.env.SERVER_PHONES_PER_USER ?? 2),
+  serverPhonesRunningMax: Number(process.env.SERVER_PHONES_RUNNING_MAX ?? 3),
 };
 
 const store = new Store();
@@ -136,6 +142,11 @@ class AgentConn {
 }
 
 const agents = new Map(); // machine database id → AgentConn
+// The redroid worker on this server: machine id 0 in URLs and device ids, shared by every user
+// (each phone belongs to the user who created it, see server_phones).
+const SERVER_MACHINE = 0;
+const SERVER_NAME = 'Máy chủ';
+let serverWorker = null;
 const channels = new Map(); // channel id → { viewer, agent, timer }
 const viewers = new Set(); // { ws, userId }
 
@@ -157,6 +168,113 @@ function registerAgent(owner, machine, ws, ip) {
   });
 }
 
+function registerWorker(ws, ip) {
+  serverWorker?.ws.close(4000, 'replaced by a new connection');
+  const worker = new AgentConn({ machineId: SERVER_MACHINE, keyId: null, userId: null }, ws, ip);
+  serverWorker = worker;
+  console.log(`server worker connected from ${ip}`);
+  ws.on('close', () => {
+    for (const job of jobs.values()) {
+      if (job.agent === worker && !job.finished) finishJob(job, 'error', 'máy chủ mất kết nối');
+    }
+    if (serverWorker === worker) serverWorker = null;
+    console.log('server worker disconnected');
+  });
+}
+
+/** Worker instance index behind an adb serial (127.0.0.1:5555+2N or emulator-5554+2N), or null. */
+function indexForSerial(serial) {
+  let m = /^127\.0\.0\.1:(\d+)$/.exec(serial ?? '');
+  if (m && Number(m[1]) >= 5555 && Number(m[1]) % 2 === 1) return (Number(m[1]) - 5555) / 2;
+  m = /^emulator-(\d+)$/.exec(serial ?? '');
+  if (m && Number(m[1]) >= 5554 && Number(m[1]) % 2 === 0) return (Number(m[1]) - 5554) / 2;
+  return null;
+}
+
+/** May this user see and control server phone #idx? (owner, or any admin) */
+function ownsServerPhone(user, idx) {
+  return Number.isInteger(idx) && (user.role === 'admin' || store.serverPhoneOwner(idx) === user.id);
+}
+
+/** The worker's instances (each { index, name, running, id, adb }), or [] when offline. */
+async function workerDevices() {
+  if (!serverWorker) return [];
+  try {
+    const { devices } = await serverWorker.request({ type: 'devices' });
+    return (devices ?? []).filter((d) => Number.isInteger(d.index));
+  } catch (err) {
+    console.warn(`server worker: ${err.message}`);
+    return [];
+  }
+}
+
+/** Server phones this user may use, in the web's device format. */
+async function serverDevices(user) {
+  return (await workerDevices())
+    .filter((d) => ownsServerPhone(user, d.index))
+    .map((d) => ({ ...d, id: d.id ? `${SERVER_MACHINE}/${d.id}` : null, agent: SERVER_NAME, machine: SERVER_MACHINE, server: true }));
+}
+
+/** What the web shows about this server's phones (null when no worker is configured). */
+function serverInfo(user) {
+  if (!config.workerKey) return null;
+  return {
+    online: !!serverWorker,
+    name: SERVER_NAME,
+    mine: store.countServerPhones(user.id),
+    perUser: config.serverPhonesPerUser,
+    total: store.countServerPhones(),
+    max: config.serverPhonesMax,
+    runningMax: config.serverPhonesRunningMax,
+  };
+}
+
+// Commands a regular user may send to server phones. Not adb / shell / files / ldconsole / logs: the
+// containers are privileged and Android's userdebug build has su, so a shell there is root on the host.
+const SERVER_USER_ACTIONS = new Set(['create', 'copy', 'launch', 'quit', 'reboot', 'rename', 'remove', 'screenshot', 'apps', 'app-launch', 'app-stop', 'app-uninstall']);
+
+/**
+ * Checks a command for the server worker and fills in what the relay decides (the index of a new
+ * phone). Returns a function to call with the outcome (true = the worker did it).
+ */
+async function prepareServerCommand(user, cmd) {
+  if (!serverWorker) throw new CommandError(409, 'Máy chủ đang offline.');
+  const admin = user.role === 'admin' && !user.viaKey;
+  if (!admin && !SERVER_USER_ACTIONS.has(cmd.action)) throw new CommandError(403, 'Lệnh này không dùng được trên điện thoại của máy chủ.');
+  if (cmd.action === 'create' || cmd.action === 'copy') {
+    if (cmd.action === 'copy' && !ownsServerPhone(user, cmd.from)) throw new CommandError(404, 'Không có máy nguồn này.');
+    if (store.countServerPhones() >= config.serverPhonesMax) throw new CommandError(409, `Máy chủ đã đủ ${config.serverPhonesMax} điện thoại.`);
+    if (!admin && store.countServerPhones(user.id) >= config.serverPhonesPerUser) {
+      throw new CommandError(409, `Mỗi tài khoản tạo tối đa ${config.serverPhonesPerUser} điện thoại trên máy chủ.`);
+    }
+    const idx = store.reserveServerPhone(user.id);
+    cmd.index = idx;
+    return (ok) => !ok && store.removeServerPhone(idx);
+  }
+  const idx = Number.isInteger(cmd.index) ? cmd.index : indexForSerial(cmd.serial);
+  if (idx === null || idx === undefined) {
+    if (admin) return () => {};
+    throw new CommandError(400, 'Cần chọn một điện thoại.');
+  }
+  if (!ownsServerPhone(user, idx)) throw new CommandError(404, 'Không có điện thoại này.');
+  if (cmd.action === 'launch') {
+    const devices = await workerDevices();
+    const running = devices.filter((d) => d.running && d.index !== idx).length;
+    if (!devices.find((d) => d.index === idx)?.running && running >= config.serverPhonesRunningMax) {
+      throw new CommandError(409, `Máy chủ đang chạy tối đa ${config.serverPhonesRunningMax} điện thoại, hãy tắt bớt máy khác.`);
+    }
+  }
+  if (cmd.action === 'remove') return (ok) => ok && store.removeServerPhone(idx);
+  return () => {};
+}
+
+/** Deletes a user's server phones from the worker (account deleted). */
+function removeServerPhonesOf(userId) {
+  for (const idx of store.serverPhonesOf(userId)) {
+    serverWorker?.request({ type: 'cmd', action: 'remove', index: idx }, 90000).catch(() => {});
+  }
+}
+
 /** Drops live connections that lost their right to exist (key revoked, user disabled, …). */
 function kickAgents(predicate, reason) {
   for (const agent of agents.values()) if (predicate(agent)) agent.ws.close(4001, reason);
@@ -166,7 +284,8 @@ function kickViewers(userId, reason) {
   for (const v of viewers) if (v.userId === userId) v.ws.close(4001, reason);
 }
 
-async function listDevices(userId) {
+async function listDevices(user) {
+  const userId = user.id;
   const names = new Map(store.listMachines(userId).map((m) => [m.id, m.name]));
   const mine = [...agents.values()].filter((a) => a.userId === userId);
   const results = await Promise.all(
@@ -181,13 +300,16 @@ async function listDevices(userId) {
       }
     }),
   );
-  return { devices: results.flat(), agents: mine.map((a) => names.get(a.machineId) ?? '?') };
+  const server = config.workerKey ? await serverDevices(user) : [];
+  return { devices: [...results.flat(), ...server], agents: mine.map((a) => names.get(a.machineId) ?? '?'), server: serverInfo(user) };
 }
 
 // ---------------------------------------------------------------- commands and APK jobs
 
 /** The user's online agent for a machine id, or null. */
 function userAgent(user, machineId) {
+  // Per-phone access to the server worker is checked command by command (prepareServerCommand).
+  if (machineId === SERVER_MACHINE) return serverWorker;
   const agent = agents.get(machineId);
   return agent?.userId === user.id ? agent : null;
 }
@@ -201,15 +323,20 @@ class CommandError extends Error {
 
 /** Runs one command on a PC (`{ type: 'cmd', action, ... }` → reply); throws CommandError. */
 async function runAgentCommand(user, machineId, cmd, timeoutMs = 30000) {
+  cmd = { ...cmd };
+  const settle = machineId === SERVER_MACHINE ? await prepareServerCommand(user, cmd) : () => {};
   const agent = userAgent(user, machineId);
   if (!agent) throw new CommandError(409, 'PC đang offline.');
   let reply;
   try {
     reply = await agent.request({ type: 'cmd', ...cmd }, timeoutMs);
   } catch (err) {
+    // Timed out: the worker may still finish (a long copy); keep a reserved phone in that case.
     const timedOut = err.message === 'agent request timed out';
+    settle(timedOut && (cmd.action === 'create' || cmd.action === 'copy'));
     throw new CommandError(504, timedOut ? 'PC không phản hồi (quá thời gian, hoặc agent cũ: hãy cập nhật ldremote.exe).' : 'PC mất kết nối.');
   }
+  settle(!reply.error);
   if (reply.error) throw new CommandError(400, reply.error);
   return reply;
 }
@@ -264,6 +391,7 @@ setInterval(() => {
 
 /** POST …/instances/:index/apk: stores the upload, then asks the agent to fetch and install it. */
 async function handleApkUpload(req, res, user, machineId, index) {
+  if (machineId === SERVER_MACHINE && !ownsServerPhone(user, index)) return sendJson(res, 404, { error: 'Không có điện thoại này.' });
   const agent = userAgent(user, machineId);
   if (!agent) return sendJson(res, 409, { error: 'PC đang offline.' });
   const size = Number(req.headers['content-length']);
@@ -317,6 +445,7 @@ function dispatchApkJob(job, index, name, size) {
 
 /** MCP install_apk: the relay downloads the URL (public addresses only), then a normal APK job. */
 async function installApkFromUrl(user, machineId, index, url) {
+  if (machineId === SERVER_MACHINE && !ownsServerPhone(user, index)) throw new ToolError('Không có điện thoại này.');
   const agent = userAgent(user, machineId);
   if (!agent) throw new ToolError('PC đang offline.');
   const job = newJob(user, agent);
@@ -344,19 +473,25 @@ function jobStatus(user, id) {
 
 /** Machines of the user with their devices, for MCP list_devices. */
 async function devicesByMachine(user) {
-  const { devices } = await listDevices(user.id);
-  return store.listMachines(user.id).map((m) => ({
+  const { devices } = await listDevices(user);
+  const server = config.workerKey
+    ? [{ machine: SERVER_MACHINE, name: SERVER_NAME, online: !!serverWorker, devices: devices.filter((d) => d.server).map((d) => ({ index: d.index, name: d.name, running: !!d.running, serial: d.id ? d.id.slice(d.id.indexOf('/') + 1) : null, adb: !!d.adb })) }]
+    : [];
+  return server.concat(store.listMachines(user.id).map((m) => ({
     machine: m.id,
     name: m.name,
     online: !!userAgent(user, m.id),
     devices: devices
       .filter((d) => d.machine === m.id)
       .map((d) => ({ index: d.index ?? null, name: d.name, running: !!d.running, serial: d.id ? d.id.slice(d.id.indexOf('/') + 1) : null, adb: !!d.adb })),
-  }));
+  })));
 }
 
 /** machine id (number or numeric string) or exact name → machine id of this user. */
 function resolveMachine(user, value) {
+  if (config.workerKey && (value === SERVER_MACHINE || value === '0' || (typeof value === 'string' && ['máy chủ', 'server'].includes(value.trim().toLowerCase())))) {
+    return SERVER_MACHINE;
+  }
   const machines = store.listMachines(user.id);
   if (Number.isInteger(value) || (typeof value === 'string' && /^\d+$/.test(value))) {
     const id = Number(value);
@@ -512,7 +647,7 @@ async function handleUserApi(req, res, user, path) {
   let m;
 
   if (path === '/api/session') return sendJson(res, 200, { user: publicUser(user) });
-  if (path === '/api/devices' && method === 'GET') return sendJson(res, 200, await listDevices(user.id));
+  if (path === '/api/devices' && method === 'GET') return sendJson(res, 200, await listDevices(user));
 
   if (path === '/api/password' && method === 'POST') {
     const b = await body(req);
@@ -602,6 +737,7 @@ async function handleUserApi(req, res, user, path) {
         return sendJson(res, 200, { ok: true });
       }
       if (method === 'DELETE') {
+        removeServerPhonesOf(id);
         store.deleteUser(id);
         kickAgents((a) => a.userId === id, 'account deleted');
         kickViewers(id, 'account deleted');
@@ -617,7 +753,7 @@ async function handleUserApi(req, res, user, path) {
 function keyUser(req) {
   if (!/^Bearer\s/i.test(req.headers.authorization ?? '')) return null;
   const owner = agentOwner(req);
-  if (!owner) return null;
+  if (!owner || owner.worker) return null;
   if (owner.key_id) store.touchApiKey(owner.key_id);
   return { id: owner.user_id, username: owner.username, role: 'user', viaKey: true };
 }
@@ -684,6 +820,7 @@ function accept(req, socket, head, onOpen) {
 function agentOwner(req) {
   const key = req.headers.authorization?.replace(/^Bearer\s+/i, '');
   if (!key) return undefined;
+  if (config.workerKey && safeEqual(key, config.workerKey)) return { worker: true, key_id: null, user_id: null, username: 'server worker' };
   if (config.legacyAgentKey && safeEqual(key, config.legacyAgentKey)) {
     const admin = store.firstAdmin();
     return admin && { key_id: null, user_id: admin.id, username: admin.username };
@@ -707,6 +844,7 @@ server.on('upgrade', (req, socket, head) => {
 
   if (url.pathname === '/agent') {
     const owner = agentOwner(req);
+    if (owner?.worker) return accept(req, socket, head, (ws) => registerWorker(ws, ip));
     const name = cleanName(req.headers['x-agent-name'], 40);
     // Agents without a machine id (older versions) are told apart by name.
     const machineId = cleanName(req.headers['x-machine-id'], 64) || name;
@@ -721,7 +859,8 @@ server.on('upgrade', (req, socket, head) => {
   if (url.pathname === '/agent/file') {
     const job = jobs.get(url.searchParams.get('job') ?? '');
     const owner = agentOwner(req);
-    if (!job || job.finished || !owner || owner.user_id !== job.userId) return reject(socket, '404 Not Found');
+    const allowed = owner && (owner.worker ? job?.agent === serverWorker : owner.user_id === job?.userId);
+    if (!job || job.finished || !allowed) return reject(socket, '404 Not Found');
     return accept(req, socket, head, (ws) => sendJobFile(ws, job));
   }
 
@@ -729,7 +868,8 @@ server.on('upgrade', (req, socket, head) => {
     const id = url.searchParams.get('id');
     const channel = channels.get(id);
     const owner = agentOwner(req);
-    if (!channel || !owner || owner.user_id !== channel.agent.userId) return reject(socket, '401 Unauthorized');
+    const allowed = owner && (owner.worker ? channel?.agent === serverWorker : channel?.agent !== serverWorker && owner.user_id === channel?.agent.userId);
+    if (!channel || !allowed) return reject(socket, '401 Unauthorized');
     channels.delete(id);
     clearTimeout(channel.timer);
     return accept(req, socket, head, (ws) => {
@@ -743,9 +883,10 @@ server.on('upgrade', (req, socket, head) => {
     if (!user || !auth.isSameOrigin(req)) return reject(socket, '401 Unauthorized');
     const device = url.searchParams.get('device') ?? '';
     const slash = device.indexOf('/');
-    const found = agents.get(Number(device.slice(0, slash)));
-    const agent = found?.userId === user.id ? found : null;
+    const machine = Number(device.slice(0, slash));
     const serial = device.slice(slash + 1);
+    const found = machine === SERVER_MACHINE ? (ownsServerPhone(user, indexForSerial(serial)) ? serverWorker : null) : agents.get(machine);
+    const agent = machine === SERVER_MACHINE || found?.userId === user.id ? found : null;
     return accept(req, socket, head, (viewer) => {
       const entry = { ws: viewer, userId: user.id };
       viewers.add(entry);
@@ -792,4 +933,7 @@ rmSync(UPLOAD_DIR, { recursive: true, force: true });
 server.listen(config.port, config.host, () => {
   console.log(`relay listening on http://${config.host}:${config.port} (trust proxy: ${config.trustProxy})`);
   console.log(config.turnSecret ? `TURN: ${config.turnHost}:${config.turnPort}` : 'TURN: not configured (WebRTC may fail on mobile networks)');
+  if (config.workerKey) {
+    console.log(`server phones: max ${config.serverPhonesMax}, ${config.serverPhonesPerUser} per user, ${config.serverPhonesRunningMax} running`);
+  }
 });

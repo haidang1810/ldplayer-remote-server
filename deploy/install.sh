@@ -274,6 +274,13 @@ main() {
   fi
   healthy || rollback
 
+  # Phones on this server: only if deploy/install-worker.sh was run once. A failed worker update
+  # leaves the (already updated) relay running.
+  if [ -f /etc/systemd/system/ldplayer-worker.service ]; then
+    step "Điện thoại trên máy chủ (ldplayer-worker)"
+    bash "$APP_DIR/deploy/install-worker.sh" --from-deploy || echo "CẢNH BÁO: cập nhật ldplayer-worker lỗi, relay vẫn chạy bản mới." >&2
+  fi
+
   step "nginx cho $DOMAIN"
   configure_nginx
 

@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS machines (
   last_ip     TEXT,
   UNIQUE (user_id, machine_id)
 );
+-- Phones on this server (redroid worker), by worker instance index: who created (owns) each one.
+CREATE TABLE IF NOT EXISTS server_phones (
+  idx         INTEGER PRIMARY KEY,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at  INTEGER NOT NULL
+);
 `;
 
 const now = () => Date.now();
@@ -236,5 +242,34 @@ export class Store {
 
   deleteMachine(userId, id) {
     return this.st('DELETE FROM machines WHERE id = ? AND user_id = ?').run(id, userId).changes > 0;
+  }
+
+  // ------------------------------------------------------------ server phones (redroid worker)
+
+  /** Reserves the lowest free worker index for a new phone of this user; returns it. */
+  reserveServerPhone(userId) {
+    const used = new Set(this.st('SELECT idx FROM server_phones').all().map((r) => r.idx));
+    let idx = 0;
+    while (used.has(idx)) idx++;
+    this.st('INSERT INTO server_phones (idx, user_id, created_at) VALUES (?, ?, ?)').run(idx, userId, now());
+    return idx;
+  }
+
+  serverPhoneOwner(idx) {
+    return this.st('SELECT user_id FROM server_phones WHERE idx = ?').get(idx)?.user_id ?? null;
+  }
+
+  serverPhonesOf(userId) {
+    return this.st('SELECT idx FROM server_phones WHERE user_id = ? ORDER BY idx').all(userId).map((r) => r.idx);
+  }
+
+  countServerPhones(userId = null) {
+    return userId === null
+      ? this.st('SELECT COUNT(*) AS n FROM server_phones').get().n
+      : this.st('SELECT COUNT(*) AS n FROM server_phones WHERE user_id = ?').get(userId).n;
+  }
+
+  removeServerPhone(idx) {
+    this.st('DELETE FROM server_phones WHERE idx = ?').run(idx);
   }
 }

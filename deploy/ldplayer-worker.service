@@ -1,0 +1,23 @@
+[Unit]
+Description=LDPlayer Remote: phones on this server (redroid)
+After=network-online.target docker.service ldplayer-relay.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+# root: it starts privileged redroid containers and removes phone data owned by Android uids.
+User=root
+# Shares PORT (where the relay listens) and WORKER_KEY with the relay; REDROID_* / PHONE_* tune phones.
+EnvironmentFile=/opt/ldplayer-remote-server/relay.env
+# Android in a container needs the binder driver.
+ExecStartPre=-/sbin/modprobe binder_linux devices=binder,hwbinder,vndbinder
+ExecStart=/usr/local/bin/ldplayer-worker
+Restart=always
+RestartSec=3
+# Logs and the extracted scrcpy-server; phone data defaults to /var/lib/ldplayer-worker/phones.
+StateDirectory=ldplayer-worker
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
