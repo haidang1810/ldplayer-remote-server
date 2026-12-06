@@ -69,13 +69,33 @@ function toast(text, ms = 2500) {
   uiToast(text, 'info', ms);
 }
 
+// Display size on desktop: 'fit' fills the window; a number is the most one video pixel may take
+// (1 = the stream's own resolution, never blown up). Phones and full screen always fit.
+const SIZE_KEY = 'ldr-view-size';
+const SIZE_CHOICES = [['fit', 'Vừa cửa sổ'], ['1', 'Gốc (100%)'], ['0.75', 'Nhỏ (75%)'], ['0.5', 'Rất nhỏ (50%)']];
+function sizeMode() {
+  const v = storageGet(SIZE_KEY);
+  return SIZE_CHOICES.some(([k]) => k === v) ? v : '1';
+}
+function setSizeMode(mode) {
+  storageSet(SIZE_KEY, mode);
+  layout();
+}
+function sizeItems() {
+  const mode = sizeMode();
+  return [{ title: 'Kích thước hiển thị' }, ...SIZE_CHOICES.map(([k, label]) => ({ label, icon: k === mode ? 'check' : 'blank', onClick: () => setSizeMode(k) }))];
+}
+
 function layout() {
   const vw = videoW || canvas.width || 16;
   const vh = videoH || canvas.height || 9;
   const cs = getComputedStyle(stage); // padding keeps clear of the notch in full-screen mode
   const sw = stage.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
   const sh = stage.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
-  const scale = Math.min(sw / vw, sh / vh);
+  const fit = Math.min(sw / vw, sh / vh);
+  const mode = sizeMode();
+  const fill = mode === 'fit' || document.fullscreenElement || document.body.classList.contains('immersive') || matchMedia('(max-width: 760px)').matches;
+  const scale = fill ? fit : Math.min(fit, Number(mode));
   surface.style.width = `${Math.floor(vw * scale)}px`;
   surface.style.height = `${Math.floor(vh * scale)}px`;
   surfaceRect = null;
@@ -1170,7 +1190,7 @@ $('btn-clipboard').addEventListener('click', () => openClipboardDialog());
 $('btn-shot').addEventListener('click', screenshot);
 $('btn-apk').addEventListener('click', needInstance(openApkDialog));
 $('btn-apps').addEventListener('click', needInstance(openAppsDialog));
-$('btn-power').addEventListener('click', (e) => openMenu(e.currentTarget, [...powerItems(), '-', ...qualityItems(), '-', { label: statsOn() ? 'Ẩn thông số kết nối' : 'Hiện thông số kết nối', icon: 'stats', onClick: () => setStats(!statsOn()) }]));
+$('btn-power').addEventListener('click', (e) => openMenu(e.currentTarget, [...powerItems(), '-', ...sizeItems(), '-', ...qualityItems(), '-', { label: statsOn() ? 'Ẩn thông số kết nối' : 'Hiện thông số kết nối', icon: 'stats', onClick: () => setStats(!statsOn()) }]));
 
 // Mobile "more" sheet (and the header ⋯ on desktop): everything the side toolbar has.
 function openMoreMenu(anchor) {
