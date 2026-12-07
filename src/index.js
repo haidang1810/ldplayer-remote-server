@@ -229,9 +229,47 @@ function serverInfo(user) {
   };
 }
 
-// Commands a regular user may send to server phones. Not adb / shell / files / ldconsole / logs: the
-// containers are privileged and Android's userdebug build has su, so a shell there is root on the host.
-const SERVER_USER_ACTIONS = new Set(['create', 'copy', 'launch', 'quit', 'reboot', 'rename', 'remove', 'screenshot', 'apps', 'app-launch', 'app-stop', 'app-uninstall']);
+// Commands a regular user may send to server phones. The containers are privileged and Android's
+// userdebug build has su, so a free shell there is root on the host: regular users get adb only
+// through checkServerAdb (a few Android tools, no shell syntax) and files only under /sdcard.
+// Admins (web session or their API key, e.g. an AI agent on MCP) may send anything.
+const SERVER_USER_ACTIONS = new Set(['create', 'copy', 'launch', 'quit', 'reboot', 'rename', 'remove', 'screenshot', 'apps', 'app-launch', 'app-stop', 'app-uninstall', 'adb', 'push', 'pull']);
+
+/** Android tools a regular user may run on a server phone through adb shell. */
+const SERVER_SHELL_TOOLS = new Set(['input', 'am', 'pm', 'wm', 'getprop', 'dumpsys', 'uiautomator', 'settings', 'logcat', 'cat', 'ls', 'screencap', 'monkey', 'cmd']);
+/** Anything the device shell would interpret: chaining, pipes, redirects, substitution, quotes, globs. */
+const SHELL_SYNTAX = /[;&|`$<>(){}\\\n'"*?~!#]/;
+/** `cmd` services that cannot reach outside Android. */
+const SERVER_CMD_SERVICES = new Set(['package', 'activity', 'window', 'statusbar', 'input', 'notification', 'wifi', 'connectivity', 'display', 'uimode', 'appops', 'power']);
+
+function sdcardPath(p) {
+  return typeof p === 'string' && /^\/(sdcard|storage\/emulated\/0)(\/|$)/.test(p) && !p.split('/').includes('..') && !SHELL_SYNTAX.test(p);
+}
+
+/**
+ * Regular users' adb on server phones: `logcat`, or `shell <tool> args…` with a tool from
+ * SERVER_SHELL_TOOLS and no shell syntax. Rewrites the args so adb quotes every word (a single
+ * command string would be parsed by the device shell). Throws CommandError when refused.
+ */
+function checkServerAdb(cmd) {
+  const args = Array.isArray(cmd.args) ? cmd.args.map(String) : [];
+  const refuse = (why) => {
+    throw new CommandError(403, `Trên điện thoại của máy chủ, tài khoản thường chỉ chạy được logcat và shell ${[...SERVER_SHELL_TOOLS].join(' / ')}, không dùng ; | $ > hay dấu nháy (${why}).`);
+  };
+  if (args[0] === 'logcat') {
+    if (args.some((a) => SHELL_SYNTAX.test(a))) refuse('ký tự đặc biệt trong logcat');
+    return;
+  }
+  if (args[0] !== 'shell' || args.length < 2) refuse(`adb ${args[0] ?? ''} không được phép`);
+  // ["shell", "input tap 1 2"] (the MCP shell tool) or ["shell", "input", "tap", "1", "2"].
+  const words = args.length === 2 ? args[1].trim().split(/\s+/) : args.slice(1);
+  if (!words.length || words.some((w) => w === '' || SHELL_SYNTAX.test(w))) refuse('có ký tự đặc biệt của shell');
+  const tool = words[0];
+  if (!SERVER_SHELL_TOOLS.has(tool)) refuse(`"${tool}" không được phép`);
+  if ((tool === 'cat' || tool === 'ls') && !words.slice(1).filter((w) => !w.startsWith('-')).every(sdcardPath)) refuse('chỉ đọc trong /sdcard');
+  if (tool === 'cmd' && !SERVER_CMD_SERVICES.has(words[1])) refuse(`cmd ${words[1] ?? ''} không được phép`);
+  cmd.args = ['shell', ...words];
+}
 
 /**
  * Checks a command for the server worker and fills in what the relay decides (the index of a new
@@ -239,8 +277,12 @@ const SERVER_USER_ACTIONS = new Set(['create', 'copy', 'launch', 'quit', 'reboot
  */
 async function prepareServerCommand(user, cmd) {
   if (!serverWorker) throw new CommandError(409, 'Máy chủ đang offline.');
-  const admin = user.role === 'admin' && !user.viaKey;
+  const admin = user.role === 'admin';
   if (!admin && !SERVER_USER_ACTIONS.has(cmd.action)) throw new CommandError(403, 'Lệnh này không dùng được trên điện thoại của máy chủ.');
+  if (!admin && cmd.action === 'adb') checkServerAdb(cmd);
+  if (!admin && (cmd.action === 'push' || cmd.action === 'pull') && !sdcardPath(cmd.remote)) {
+    throw new CommandError(403, 'Trên điện thoại của máy chủ chỉ đọc/ghi file trong /sdcard.');
+  }
   if (cmd.action === 'create' || cmd.action === 'copy') {
     if (cmd.action === 'copy' && !ownsServerPhone(user, cmd.from)) throw new CommandError(404, 'Không có máy nguồn này.');
     if (store.countServerPhones() >= config.serverPhonesMax) throw new CommandError(409, `Máy chủ đã đủ ${config.serverPhonesMax} điện thoại.`);
@@ -755,7 +797,8 @@ function keyUser(req) {
   const owner = agentOwner(req);
   if (!owner || owner.worker) return null;
   if (owner.key_id) store.touchApiKey(owner.key_id);
-  return { id: owner.user_id, username: owner.username, role: 'user', viaKey: true };
+  // The account's real role: an admin's key (an AI agent on MCP) may use the server phones' shell.
+  return { id: owner.user_id, username: owner.username, role: owner.role === 'admin' ? 'admin' : 'user', viaKey: true };
 }
 
 async function handleRequest(req, res) {

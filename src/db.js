@@ -198,7 +198,7 @@ export class Store {
   apiKeyOwner(key) {
     if (!key) return undefined;
     return this.st(
-      `SELECT k.id AS key_id, u.id AS user_id, u.username FROM api_keys k JOIN users u ON u.id = k.user_id
+      `SELECT k.id AS key_id, u.id AS user_id, u.username, u.role FROM api_keys k JOIN users u ON u.id = k.user_id
        WHERE k.key_hash = ? AND u.status = 'active'`,
     ).get(sha256(key));
   }

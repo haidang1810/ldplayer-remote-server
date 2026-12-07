@@ -49,7 +49,9 @@ const TOOLS = [
     description:
       'Runs a shell command line on the device (adb shell "<command>", as the shell user; prefix with su -c "…" for root when the instance has root enabled). Pipes, &&, quotes work. ' +
       'Useful: input tap X Y, input swipe X1 Y1 X2 Y2 MS, input text "abc", input keyevent KEYCODE_HOME|KEYCODE_BACK, am start -n pkg/activity, am force-stop pkg, ' +
-      'pm list packages -3, dumpsys window | grep mCurrentFocus, wm size, getprop, uiautomator dump /sdcard/ui.xml && cat /sdcard/ui.xml.',
+      'pm list packages -3, dumpsys window | grep mCurrentFocus, wm size, getprop, uiautomator dump /sdcard/ui.xml && cat /sdcard/ui.xml. ' +
+      'On the server-hosted phones (machine 0) an account that is not admin may run one tool per call, without shell syntax (; | && $ quotes): ' +
+      'input, am, pm, wm, getprop, dumpsys, uiautomator, settings, logcat, screencap, monkey, cmd <package|activity|window|…>, cat / ls under /sdcard.',
     inputSchema: {
       type: 'object',
       properties: { ...targetProps, command: { type: 'string', description: 'Shell command line.' }, timeout_seconds: timeoutProp(30, 600) },
@@ -90,7 +92,7 @@ const TOOLS = [
   },
   {
     name: 'push_file',
-    description: 'Writes a file to the device (up to 8 MB). Give the content as text or as base64.',
+    description: 'Writes a file to the device (up to 8 MB). Give the content as text or as base64. On the server-hosted phones a non-admin account may only use /sdcard.',
     inputSchema: {
       type: 'object',
       properties: {

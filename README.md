@@ -110,7 +110,11 @@ Cấu hình trong `relay.env` (đổi xong: `systemctl restart ldplayer-relay ld
 
 Tham khảo (VPS 12 nhân không GPU, một game 2D, 540×960, 30 fps, đang có người xem): mỗi máy khoảng 3–4 nhân CPU và 1 GB RAM. Đặt `SERVER_PHONES_RUNNING_MAX` theo số nhân của server.
 
-**Bảo mật:** redroid bắt buộc chạy container `--privileged`, và Android bản userdebug có `su`: ai có adb shell vào máy là có thể lên root trên chính server. Vì vậy với điện thoại trên máy chủ, người dùng thường chỉ được xem, điều khiển, bật/tắt, đổi tên, nhân bản, xoá, cài APK và quản lý ứng dụng; các lệnh `adb`, `shell`, `push_file` / `pull_file`, `ldconsole`, `agent_log` (web và MCP) chỉ dành cho admin đăng nhập bằng web. Khoá tài khoản không tắt máy của họ; xoá tài khoản thì xoá luôn điện thoại của họ trên máy chủ.
+**Bảo mật:** redroid bắt buộc chạy container `--privileged`, và Android bản userdebug có `su`: ai có shell tự do vào máy là có thể lên root trên chính server. Vì vậy với điện thoại trên máy chủ:
+- **Admin** (đăng nhập web, hoặc API key của tài khoản admin, ví dụ AI agent qua MCP) dùng được mọi công cụ như trên PC LDPlayer: `adb`, `shell`, `push_file` / `pull_file`, `agent_log`. Giữ kỹ API key của admin: lộ key là lộ quyền root trên server.
+- **Người dùng thường** được xem, điều khiển, bật/tắt, đổi tên, nhân bản, xoá, cài APK, quản lý ứng dụng, cộng thêm: `logcat` và `shell` với một lệnh mỗi lần trong `input`, `am`, `pm`, `wm`, `getprop`, `dumpsys`, `uiautomator`, `settings`, `screencap`, `monkey`, `cmd <package|activity|window|…>`, `cat` / `ls` trong `/sdcard`; không được dùng cú pháp shell (`;` `|` `&&` `$` dấu nháy…), relay tách lệnh thành từng từ để adb tự đặt trong nháy. `push_file` / `pull_file` chỉ trong `/sdcard`. Không có `ldconsole`, `agent_log`.
+
+Khoá tài khoản không tắt máy của họ; xoá tài khoản thì xoá luôn điện thoại của họ trên máy chủ.
 
 ## MCP cho AI agent
 
